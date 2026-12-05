@@ -100,7 +100,7 @@
       bar.firstChild.style.width = (i / total) * 100 + '%';
       // falsche Fragen kommen 3 Fragen später nochmal
       const due = retry.findIndex((r) => r.at <= i);
-      q = due >= 0 ? retry.splice(due, 1)[0].q.again() : opts.next();
+      if (due >= 0) { q = retry.splice(due, 1)[0].q.again(); q.isRetry = true; } else q = opts.next();
       body.innerHTML = '';
       q.mount(body, submit);
       t0 = Date.now();
@@ -112,7 +112,7 @@
       const res = q.check(answer);
       const ms = Date.now() - t0;
       q.record(res.level, ms);
-      if (res.ok) { correct++; buzz(15); } else { buzz([40, 60, 40]); retry.push({ at: i + 3, q }); }
+      if (res.ok) { correct++; buzz(15); } else { buzz([40, 60, 40]); if (!q.isRetry) retry.push({ at: i + rnd(3, 5), q }); }
       i++;
       bar.firstChild.style.width = (i / total) * 100 + '%';
       const cls = res.ok ? (res.level === 'ok' ? 'warn' : 'good') : 'bad';
@@ -216,32 +216,31 @@
 
   /** Wie nützlich ist es, diesen Rest zu kennen? (kommt im Hobby-Spiel häufig vor) */
   function priority(s) {
-    let p;
-    if (FD.BOGEYS.includes(s)) p = 0.35;
-    else if (s <= 40) p = 3;
-    else if (s <= 60) p = 3;
-    else if (s <= 100) p = 2.5;
-    else if (s <= 120) p = 1.5;
-    else if (s <= 140) p = 0.9;
-    else if (s <= 160) p = 0.55;
-    else p = 0.4;
-    if ([32, 40, 16, 36, 20, 24, 8, 50, 100, 60, 81, 121, 170].includes(s)) p *= 1.4;
-    return p;
+    if (FD.BOGEYS.includes(s)) return 0.5;
+    if (s <= 100) return 2.5;
+    if (s <= 120) return 1.8;
+    if (s <= 140) return 1.3;
+    if (s <= 160) return 1;
+    return 0.8;
   }
-  const BOX_W = [5, 3, 1.6, 0.7, 0.3];
+  const BOX_W = [4, 2.2, 1.3, 0.7, 0.35];
 
   let lastScores = [];
   function nextScore(rangeKey) {
     const r = RANGES[rangeKey];
+    const block = Math.min(20, Math.floor((r.to - r.from + 1) / 2));
+    const recent = lastScores.slice(0, block);
     const items = [];
-    for (let s = r.from; s <= r.to; s++) if (!lastScores.includes(s)) items.push(s);
+    for (let s = r.from; s <= r.to; s++) if (!recent.includes(s)) items.push(s);
+    const now = Date.now();
     const s = weighted(items, (x) => {
       const c = S.state.checkout[x];
-      const box = c ? c.box : 0;
-      const fresh = c ? 1 : 1.3;
-      return priority(x) * BOX_W[box] * fresh;
+      if (!c || !c.seen) return priority(x) * 6; // noch nie gesehen → stark bevorzugt
+      const mins = (now - c.last) / 60000;
+      const fresh = mins < 10 ? 0.2 : mins < 120 ? 0.6 : 1; // auch über Sitzungen hinweg
+      return priority(x) * BOX_W[c.box] * fresh;
     });
-    lastScores = [s, ...lastScores].slice(0, 6);
+    lastScores = [s, ...lastScores].slice(0, 20);
     return s;
   }
 
@@ -268,19 +267,31 @@
 
   function mutateRoute(route, score) {
     const ds = route.split(' ');
-    for (let tries = 0; tries < 30; tries++) {
+    for (let tries = 0; tries < 40; tries++) {
       const k = Math.floor(Math.random() * ds.length);
       const d = FD.dart(ds[k]);
       if (d.n === 25) continue;
-      const delta = pick([-3, -2, -1, 1, 1, 2, 3]);
-      const n = d.n + delta;
-      if (n < 1 || n > 20) continue;
       const copy = ds.slice();
-      copy[k] = d.m + n;
-      // manchmal Triple ↔ Single verwechseln (klassischer Rechenfehler)
-      if (Math.random() < 0.15 && d.m === 'T') copy[k] = 'S' + d.n;
+      const kind = Math.random();
+      if (kind < 0.45) {
+        // Zahl knapp daneben (Rechenfehler)
+        const n = d.n + pick([-3, -2, -1, 1, 2, 3]);
+        if (n < 1 || n > 20) continue;
+        copy[k] = d.m + n;
+      } else if (kind < 0.7) {
+        // Nachbarzahl auf der Scheibe
+        copy[k] = d.m + pick(FD.neighbours(d.n));
+      } else if (kind < 0.85 && k < ds.length - 1) {
+        // Triple/Single/Doppel verwechselt
+        copy[k] = pick(['S', 'D', 'T'].filter((m) => m !== d.m)) + d.n;
+      } else {
+        // anderes Doppel am Ende
+        const n = ds.length > 1 ? rnd(1, 20) : d.n + pick([-2, -1, 1, 2]);
+        if (n < 1 || n > 20) continue;
+        copy[copy.length - 1] = 'D' + n;
+      }
       const r = copy.join(' ');
-      if (FD.routeSum(r) !== score) return r;
+      if (r !== route && FD.routeSum(r) !== score) return r;
     }
     return null;
   }
@@ -443,37 +454,47 @@
   };
 
   /* ---------- Kopfrechnen ---------- */
+  const recentKeys = {};
   function weakPick(id, gen) {
     const w = S.state.weak[id] || {};
     const keys = Object.keys(w);
-    if (keys.length && Math.random() < 0.35) return pick(keys);
+    const fresh = keys.filter((k) => !(recentKeys[id] || []).includes(k));
+    if (fresh.length && Math.random() < 0.2) return pick(fresh);
     return gen();
   }
 
-  // realistische Würfe rund um 20 bzw. 19
+  // realistische Würfe rund um 20/19/18 …
   function realisticDart() {
-    const area = Math.random() < 0.65 ? [20, 1, 5] : Math.random() < 0.7 ? [19, 7, 3] : [18, 4, 1];
-    const n = Math.random() < 0.6 ? area[0] : pick(area);
+    const area = pick([[20, 1, 5], [20, 1, 5], [19, 7, 3], [19, 7, 3], [18, 4, 1], [17, 2, 3], [16, 8, 7], [15, 10, 2]]);
+    const n = Math.random() < 0.5 ? area[0] : pick(area);
     const r = Math.random();
-    if (r < 0.25) return 'T' + n;
-    if (r < 0.29) return 'D' + n;
+    if (r < 0.28) return 'T' + n;
+    if (r < 0.33) return 'D' + n;
     return 'S' + n;
   }
+  // beliebiger Wurf irgendwo auf der Scheibe
+  function anyDart() {
+    if (Math.random() < 0.05) return Math.random() < 0.6 ? 'S25' : 'D25';
+    const r = Math.random();
+    return (r < 0.3 ? 'T' : r < 0.42 ? 'D' : 'S') + rnd(1, 20);
+  }
+  const mixDart = () => (Math.random() < 0.5 ? realisticDart() : anyDart());
 
   const DRILLS = {
     triple: {
-      title: 'Triple-Werte', sub: 'T17 = ? · 57 = T?',
+      title: 'Triple & Doppel', sub: 'T17 = ? · 57 = T? · D13 = ?',
       gen() {
-        const key = weakPick('triple', () => (Math.random() < 0.7 ? 'f' : 'r') + rnd(Math.random() < 0.7 ? 11 : 1, 20));
+        const key = weakPick('triple', () => pick(['f', 'f', 'r', 'r', 'd']) + (Math.random() < 0.65 ? rnd(1, 20) : rnd(10, 20)));
         const n = +key.slice(1);
-        if (key[0] === 'f') return { key, prompt: `<div class="score">T${n}</div><p>Wie viele Punkte?</p>`, answer: 3 * n, explain: `T${n} = 3 × ${n} = <b>${3 * n}</b>. Trick: 60 − 3 × ${20 - n} = ${3 * n}.` };
-        return { key, prompt: `<div class="score">${3 * n}</div><p>Welches Triple?</p>`, prefix: 'T', answer: n, explain: `${3 * n} ÷ 3 = <b>${n}</b> → T${n}` };
+        if (key[0] === 'f') return { key, prompt: `<div class="score">T${n}</div><p>Wie viele Punkte?</p>`, answer: 3 * n, explain: `T${n} = 3 × ${n} = <b>${3 * n}</b>${n >= 10 ? `. Trick: 60 − 3 × ${20 - n} = ${3 * n}` : ''}`, board: ['T' + n] };
+        if (key[0] === 'd') return { key, prompt: `<div class="score">D${n}</div><p>Wie viele Punkte?</p>`, answer: 2 * n, explain: `D${n} = 2 × ${n} = <b>${2 * n}</b>`, board: ['D' + n] };
+        return { key, prompt: `<div class="score">${3 * n}</div><p>Welches Triple?</p>`, prefix: 'T', answer: n, explain: `${3 * n} ÷ 3 = <b>${n}</b> → T${n}`, board: ['T' + n] };
       },
     },
     sum: {
       title: 'Aufnahme zählen', sub: 'Drei Darts addieren',
       gen() {
-        const ds = [realisticDart(), realisticDart(), realisticDart()];
+        const ds = [mixDart(), mixDart(), mixDart()];
         const vals = ds.map((c) => FD.dart(c).v);
         const sum = vals.reduce((a, b) => a + b, 0);
         return { key: ds.join(' '), prompt: `<div class="darts3">${routeHTML(ds.join(' '))}</div><p>Wie viele Punkte?</p>`, answer: sum, explain: `${vals.join(' + ')} = <b>${sum}</b>`, board: ds };
@@ -483,11 +504,11 @@
       title: 'Rest rechnen', sub: 'Rest − Aufnahme',
       gen() {
         const big = Math.random() < 0.5;
-        const start = big ? rnd(140, 501) : rnd(62, 170);
-        let ds = [realisticDart(), realisticDart(), realisticDart()];
-        if (!big && Math.random() < 0.5) ds = [realisticDart()];
+        const start = big ? rnd(100, 501) : rnd(40, 170);
+        let ds = Array.from({ length: big ? 3 : rnd(1, 3) }, mixDart);
         let sum = ds.reduce((a, c) => a + FD.dart(c).v, 0);
-        while (start - sum < 2) { ds.pop(); sum = ds.reduce((a, c) => a + FD.dart(c).v, 0); }
+        while (ds.length && start - sum < 2) { ds.pop(); sum = ds.reduce((a, c) => a + FD.dart(c).v, 0); }
+        if (!ds.length) { ds = ['S' + rnd(1, Math.min(20, start - 2))]; sum = FD.dart(ds[0]).v; }
         const rest = start - sum;
         const vals = ds.map((c) => FD.dart(c).v);
         return {
@@ -503,11 +524,22 @@
       title: 'Doppel finden', sub: 'Rest ÷ 2 · aufs Doppel stellen',
       gen() {
         const r = Math.random();
-        if (r < 0.5) {
+        if (r < 0.4) {
           const s = 2 * rnd(1, 20);
           return { key: 'd' + s, prompt: `<small>Rest</small><div class="score">${s}</div><p>Welches Doppel?</p>`, prefix: 'D', answer: s / 2, explain: `${s} ÷ 2 = <b>${s / 2}</b> → D${s / 2}`, board: ['D' + s / 2] };
         }
-        const target = r < 0.8 ? 16 : 20;
+        if (r < 0.5) {
+          const s = 2 * rnd(1, 20) + 1;
+          const single = pick([1, 3, 5, 7, 9, 11, 13, 15, 17, 19].filter((x) => x < s && s - x <= 40));
+          return {
+            key: 'o' + s + ':' + single,
+            prompt: `<small>Rest</small><div class="score">${s}</div><p>Du triffst <b>S${single}</b>. Welches Doppel bleibt?</p>`,
+            prefix: 'D', answer: (s - single) / 2,
+            explain: `${s} − ${single} = ${s - single} → ÷ 2 = <b>${(s - single) / 2}</b>. Ungerade − ungerade = gerade.`,
+            board: ['S' + single, 'D' + (s - single) / 2],
+          };
+        }
+        const target = weighted([16, 20, 8, 12, 18, 10, 14, 4], (t) => ({ 16: 4, 20: 3, 8: 2, 12: 2 }[t] || 1));
         const s = 2 * target + rnd(1, 20);
         return {
           key: 's' + s + ':' + target,
@@ -521,35 +553,64 @@
     twodart: {
       title: '2-Dart-Finish', sub: 'Triple + Doppel kombinieren',
       gen() {
-        let s, route;
-        do { s = rnd(61, 110); route = FD.bestRoute(s, 2); } while (!route || route.split(' ').length !== 2 || route[0] !== 'T');
-        const [t, d] = FD.routeDarts(route);
+        // frei kombiniert: beliebiges Triple + beliebiges Doppel
+        const t = FD.dart('T' + (Math.random() < 0.7 ? rnd(10, 20) : rnd(1, 20)));
+        const d = FD.dart(Math.random() < 0.08 ? 'D25' : 'D' + weighted(Array.from({ length: 20 }, (_, i) => i + 1), (n) => (n % 2 ? 1 : 2)));
+        const s = t.v + d.v;
+        const route = t.code + ' ' + d.code;
+        const best = FD.bestRoute(s, 2);
+        const tip = best && !FD.sameRoute(best, route) ? `<br><small>Empfohlen für ${s}: ${FD.routeLabel(best)}</small>` : '';
         if (Math.random() < 0.5) {
-          return { key: 't' + s, prompt: `<small>Rest</small><div class="score">${s}</div><p>Ende auf <b>D${d.n === 25 ? 'Bull' : d.n}</b> – welches Triple vorher?</p>`, prefix: 'T', answer: t.n, explain: `${s} − ${d.v} = ${t.v} → ${t.v} ÷ 3 = <b>${t.n}</b> → ${routeHTML(route)}`, board: [t.code, d.code] };
+          return { key: 't' + route, prompt: `<small>Rest</small><div class="score">${s}</div><p>Ende auf <b>${FD.label(d.code)}</b> (${d.v}) – welches Triple vorher?</p>`, prefix: 'T', answer: t.n, explain: `${s} − ${d.v} = ${t.v} → ${t.v} ÷ 3 = <b>${t.n}</b> → ${routeHTML(route)}${tip}`, board: [t.code, d.code] };
         }
-        return { key: 'd' + s, prompt: `<small>Rest</small><div class="score">${s}</div><p>Erst <b>T${t.n}</b> – welches Doppel bleibt?</p>`, prefix: d.n === 25 ? '' : 'D', answer: d.n === 25 ? 25 : d.n, explain: `${FD.subTrick(s, t.v)} → ${d.v} ÷ 2 = <b>${d.n}</b> → ${routeHTML(route)}`, board: [t.code, d.code] };
+        return { key: 'd' + route, prompt: `<small>Rest</small><div class="score">${s}</div><p>Erst <b>T${t.n}</b> – welches Doppel bleibt?</p>`, prefix: d.n === 25 ? '' : 'D', answer: d.n, explain: `${FD.subTrick(s, t.v)} → ${d.v} ÷ 2 = <b>${d.n}</b> → ${routeHTML(route)}${tip}`, board: [t.code, d.code] };
       },
     },
     miss: {
-      title: 'Fehlwurf', sub: 'Single statt Triple – was nun?',
+      title: 'Fehlwurf', sub: 'Daneben geworfen – was bleibt?',
       gen() {
-        let s, route;
-        do { s = rnd(61, 170); route = FD.ROUTES[s] && FD.ROUTES[s][0]; } while (!route || route[0] !== 'T');
-        const first = FD.dart(route.split(' ')[0]);
-        const rest = s - first.n;
+        // beliebiger Weg (auch Alternativen), Fehlwurf an beliebiger Position
+        let s, route, k, ds;
+        for (;;) {
+          s = rnd(10, 170);
+          if (!FD.ROUTES[s]) continue;
+          route = pick(FD.ROUTES[s]);
+          ds = route.split(' ');
+          const cand = ds.map((c, i) => i).filter((i) => ds[i][0] !== 'S' && FD.dart(ds[i]).n !== 25);
+          if (!cand.length) continue;
+          k = pick(cand);
+          break;
+        }
+        const aimed = FD.dart(ds[k]);
+        const before = ds.slice(0, k).reduce((a, c) => a + FD.dart(c).v, 0);
+        const r = Math.random();
+        const hit = r < 0.6 ? 'S' + aimed.n : r < 0.85 ? 'S' + pick(FD.neighbours(aimed.n)) : aimed.m + pick(FD.neighbours(aimed.n));
+        const hv = FD.dart(hit).v;
+        const now = s - before;
+        const rest = now - hv;
+        if (rest < 2) return this.gen();
+        const left = ds.length - k - 1;
+        const next = left ? FD.bestRoute(rest, left) : null;
+        const pre = k ? `Schon geworfen: ${routeHTML(ds.slice(0, k).join(' '))} → Rest ${now}<br>` : '';
         return {
-          key: 'm' + s,
-          prompt: `<small>Rest</small><div class="score">${s}</div><p>Plan: ${routeHTML(route)}<br>Du triffst nur <b>S${first.n}</b>. Rest?</p>`,
+          key: 'm' + s + route + k + hit,
+          prompt: `<small>Rest</small><div class="score">${s}</div><p>Plan: ${routeHTML(route)}<br>${pre}Statt <b>${FD.label(aimed.code)}</b> triffst du <b>${FD.label(hit)}</b>. Rest?</p>`,
           answer: rest,
-          explain: `${FD.subTrick(s, first.n)}${FD.bestRoute(rest, route.split(' ').length - 1) ? ` → weiter mit ${routeHTML(FD.bestRoute(rest, route.split(' ').length - 1))}` : ' → kein Finish mehr in dieser Aufnahme'}`,
-          board: ['S' + first.n],
+          explain: `${FD.subTrick(now, hv)}${left ? (next ? ` → weiter mit ${routeHTML(next)}` : ` → mit ${left} Dart${left > 1 ? 's' : ''} kein Finish mehr`) : ' → nächste Aufnahme'}`,
+          board: ds.slice(0, k).concat(hit),
         };
       },
     },
   };
 
   function drillQuestion(id, given) {
-    const d = given || DRILLS[id].gen();
+    let d = given;
+    if (!d) {
+      const rec = recentKeys[id] || (recentKeys[id] = []);
+      for (let k = 0; k < 25; k++) { d = DRILLS[id].gen(); if (!rec.includes(d.key)) break; }
+      rec.unshift(d.key);
+      rec.length = Math.min(rec.length, 25);
+    }
     let pad;
     return {
       mount(body, submit) {

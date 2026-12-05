@@ -1,5 +1,5 @@
 /* Offline-Cache: network-first, damit Updates sofort ankommen. */
-const CACHE = 'finisher-v1';
+const CACHE = 'finisher-v2';
 const FILES = ['./', 'index.html', 'css/style.css', 'js/data.js', 'js/darts.js', 'js/board.js', 'js/store.js', 'js/app.js', 'icon.svg', 'manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
